@@ -476,8 +476,8 @@ class SlimClient:
 
     @property
     def current_media(self) -> MediaDetails | None:
-        """Return the currently playing media(details)."""
-        return self._current_media
+        """Return the playing media, or the stream that replaces a flushed one."""
+        return self._current_media or self._buffering_media
 
     @property
     def next_media(self) -> MediaDetails | None:
@@ -651,6 +651,8 @@ class SlimClient:
             # flush buffers before playback of a new track
             await self._send_strm(b"f", autostart=b"0")
             await self._send_strm(b"q", flags=0)
+            # as in LMS, the flushed track is over: the new stream is current from now
+            self._current_media = None
             self._next_media = None
             # the flushed stream's position no longer applies; reset the elapsed
             # baseline and ignore the flushed stream's trailing STMt heartbeats

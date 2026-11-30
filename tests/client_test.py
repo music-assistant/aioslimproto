@@ -258,6 +258,45 @@ class TestGaplessHandoffState:
         assert live_client.state == PlayerState.BUFFERING
 
 
+class TestCurrentMediaOfANewStream:
+    """As in LMS, a flushed track is over, while a gapless one plays until STMs."""
+
+    @staticmethod
+    async def _play(client: SlimClient, url: str) -> None:
+        """Start a track the way the player reports it."""
+        await client.play_url(url=url)
+        client._process_stat_stmc(b"")  # noqa: SLF001
+        await client._process_stat_stms(b"")  # noqa: SLF001
+
+    @pytest.mark.asyncio
+    async def test_a_flush_makes_the_new_stream_current_before_it_starts(
+        self, live_client: SlimClient
+    ) -> None:
+        """The stream that replaces a flushed one is current while it buffers."""
+        await self._play(live_client, _TRACK_URL)
+
+        await live_client.play_url(url=_NEXT_URL)
+
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _NEXT_URL
+
+    @pytest.mark.asyncio
+    async def test_a_gapless_stream_is_current_once_it_starts(
+        self, live_client: SlimClient
+    ) -> None:
+        """The playing track stays current until the enqueued one starts."""
+        await self._play(live_client, _TRACK_URL)
+        live_client._process_stat_stmd(b"")  # noqa: SLF001
+
+        await live_client.play_url(url=_NEXT_URL, enqueue=True)
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _TRACK_URL
+
+        await live_client._process_stat_stms(b"")  # noqa: SLF001
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _NEXT_URL
+
+
 def _press(client: SlimClient, kind: str, key: str, timestamp: int = 1000) -> None:
     """Let the player report a press of play or pause, on a button or the remote."""
     if kind == "butn":
@@ -790,8 +829,11 @@ class TestUpdateMetadata:
         """A stream that buffers starts with the metadata it was given last."""
         await live_client.play_url(url=_TRACK_URL, metadata={"title": "Old"})
         await live_client._process_stat_stms(b"")  # noqa: SLF001
+        live_client._process_stat_stmd(b"")  # noqa: SLF001
         await live_client.play_url(
-            url="http://127.0.0.1:8080/next.wav", metadata={"title": "One"}
+            url="http://127.0.0.1:8080/next.wav",
+            metadata={"title": "One"},
+            enqueue=True,
         )
 
         await live_client.update_metadata({"title": "Two"})
