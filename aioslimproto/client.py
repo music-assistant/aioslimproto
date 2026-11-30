@@ -651,7 +651,7 @@ class SlimClient:
             # flush buffers before playback of a new track
             await self._send_strm(b"f", autostart=b"0")
             await self._send_strm(b"q", flags=0)
-            # as in LMS, the flushed track is over: the new stream is current from now
+            # as in LMS, a flushed track is over: the new stream is current
             self._current_media = None
             self._next_media = None
             # the flushed stream's position no longer applies; reset the elapsed
