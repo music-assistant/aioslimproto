@@ -1627,3 +1627,91 @@ class TestExtraRoutes:
     def test_without_routes_there_are_none(self, dummy_server: SlimServer) -> None:
         """The default is no extra routes."""
         assert SlimProtoCLI(dummy_server).extra_routes == {}
+
+
+class TestCometDStreamingConnection:
+    """A client keeping one streaming CometD connection open, as LMS serves it."""
+
+    @staticmethod
+    async def _post(writer: asyncio.StreamWriter, messages: list[dict]) -> None:
+        """Send one POST /cometd on the connection, without waiting for its response."""
+        body = json.dumps(messages).encode()
+        writer.write(
+            b"POST /cometd HTTP/1.1\r\nHost: test\r\n"
+            b"Content-Type: text/json;charset=UTF-8\r\n"
+            b"Content-Length: %d\r\n\r\n" % len(body) + body
+        )
+        await writer.drain()
+
+    @staticmethod
+    async def _read_until(reader: asyncio.StreamReader, needle: bytes) -> bytes:
+        """Read from the connection until needle shows up."""
+        received = b""
+        while needle not in received:
+            data = await reader.read(65536)
+            assert data, "connection closed"
+            received += data
+        return received
+
+    async def _open_stream(
+        self,
+    ) -> tuple[SlimServer, asyncio.StreamReader, asyncio.StreamWriter, str]:
+        """Handshake and open the streaming /meta/connect, as the Eversolo T8 does."""
+        server = SlimServer(
+            ip_address="127.0.0.1", name="test", cli_port=None, cli_port_json=0
+        )
+        await server.cli.start()
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", server.cli.cli_port_json
+        )
+        await self._post(
+            writer,
+            [{"channel": "/meta/handshake", "id": "1", "version": "1.0"}],
+        )
+        received = await self._read_until(reader, b'"clientId": "')
+        client_id = received.split(b'"clientId": "')[1].split(b'"')[0].decode()
+        await self._post(
+            writer,
+            [
+                {
+                    "channel": "/meta/connect",
+                    "id": "2",
+                    "clientId": client_id,
+                    "connectionType": "streaming",
+                }
+            ],
+        )
+        await self._read_until(reader, b'"/meta/connect"')
+        return server, reader, writer, client_id
+
+    async def test_a_pipelined_connect_is_answered_on_the_open_stream(self) -> None:
+        """The client's keep-alive /meta/connect gets its reply as a new chunk."""
+        server, reader, writer, client_id = await self._open_stream()
+        try:
+            await self._post(
+                writer,
+                [
+                    {
+                        "channel": "/meta/connect",
+                        "id": "3",
+                        "clientId": client_id,
+                        "connectionType": "streaming",
+                    }
+                ],
+            )
+            async with asyncio.timeout(1):
+                await self._read_until(reader, b'"id": "3", "channel": "/meta/connect"')
+        finally:
+            writer.close()
+            await server.cli.stop()
+
+    async def test_closing_the_stream_drops_the_session_at_once(self) -> None:
+        """The session goes when the client closes the stream, not on the next write."""
+        server, _reader, writer, client_id = await self._open_stream()
+        try:
+            writer.close()
+            async with asyncio.timeout(1):
+                while client_id in server.cli._cometd_clients:  # noqa: SLF001, ASYNC110
+                    await asyncio.sleep(0.05)
+        finally:
+            await server.cli.stop()
