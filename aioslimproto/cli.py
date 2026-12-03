@@ -20,8 +20,10 @@ from collections.abc import Awaitable, Callable
 import contextlib
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 import inspect
 import json
+import re
 import time
 from typing import TYPE_CHECKING, Any, Literal, cast
 import urllib.parse
@@ -448,21 +450,15 @@ class SlimProtoCLI:
         # return the response to the client
         return web.json_response(result)
 
-    async def _handle_cometd_client(  # noqa: PLR0912, C901
-        self, request: web.Request
-    ) -> web.Response:
-        """
-        Handle CometD request on the json CLI.
-
-        https://github.com/Logitech/slimserver/blob/public/8.4/Slim/Web/Cometd.pm
-        """
+    def _process_cometd_messages(
+        self, json_msg: list[dict[str, Any]]
+    ) -> tuple[CometDClient | None, list[dict[str, Any]], str | None]:
+        """Return the client to stream to (None if final), replies, connection type."""
         logger = self.logger.getChild("cometd")
         # ruff: noqa: PLR0915
         clientid: str = ""
-        response = []
-        streaming = False
-        long_poll = False
-        json_msg: list[dict[str, Any]] = await request.json()
+        response: list[dict[str, Any]] = []
+        connection_type: str | None = None
         # cometd message is an array of commands/messages
         for cometd_msg in json_msg:
             channel = cometd_msg.get("channel")
@@ -509,7 +505,8 @@ class SlimProtoCLI:
             if clientid not in self._cometd_clients:
                 # If a client sends any request and we do not have a valid clid record
                 # because the streaming connection has been lost for example, re-handshake them
-                return web.json_response(
+                return (
+                    None,
                     [
                         {
                             "id": msgid,
@@ -527,6 +524,7 @@ class SlimProtoCLI:
                             },
                         },
                     ],
+                    None,
                 )
 
             # get the cometd_client object for the clientid
@@ -563,8 +561,8 @@ class SlimProtoCLI:
             elif channel in ("/meta/connect", "/meta/reconnect"):
                 # (re)connect message
                 logger.debug("Client (re-)connected: %s", clientid)
-                streaming = cometd_msg["connectionType"] == "streaming"
-                long_poll = not streaming
+                connection_type = cometd_msg["connectionType"]
+                streaming = connection_type == "streaming"
                 cometd_client.streaming = streaming
                 # confirm the connection
                 response.append(
@@ -590,7 +588,8 @@ class SlimProtoCLI:
                 # disconnect message
                 logger.debug("CometD Client disconnected: %s", clientid)
                 self._cometd_clients.pop(clientid)
-                return web.json_response(
+                return (
+                    None,
                     [
                         {
                             "id": msgid,
@@ -603,6 +602,7 @@ class SlimProtoCLI:
                             ),
                         },
                     ],
+                    None,
                 )
 
             elif channel == "/meta/subscribe":
@@ -718,6 +718,20 @@ class SlimProtoCLI:
                 )
         if not clientid:
             # Only stale unsubscribes were sent, there is no session to drain
+            return None, response, None
+        return cometd_client, response, connection_type
+
+    async def _handle_cometd_client(self, request: web.Request) -> web.Response:
+        """
+        Handle CometD request on the json CLI.
+
+        https://github.com/Logitech/slimserver/blob/public/8.4/Slim/Web/Cometd.pm
+        """
+        json_msg: list[dict[str, Any]] = await request.json()
+        cometd_client, response, connection_type = self._process_cometd_messages(
+            json_msg
+        )
+        if cometd_client is None:
             return web.json_response(response)
         # append any remaining messages from the queue
         while True:
@@ -734,10 +748,10 @@ class SlimProtoCLI:
             "Expires": "-1",
             "Connection": "keep-alive",
         }
-        if not streaming:
+        if connection_type != "streaming":
             # Long-polling connect: if we don't already have queued data messages,
             # hold the connection open until a message arrives or timeout (30s).
-            if long_poll and not any(
+            if connection_type and not any(
                 msg for msg in response if msg.get("channel", "").startswith("/slim/")
             ):
                 try:
@@ -768,27 +782,24 @@ class SlimProtoCLI:
         await resp.write(chunk)
 
         # keep delivering messages to the client until it disconnects
-        # keep sending messages/events from the client's queue
+        streamer = asyncio.create_task(self._stream_cometd_events(resp, cometd_client))
+        # aiohttp dispatches a pipelined request only after this handler returns, so
+        # read them ourselves and answer on the open stream, like LMS does.
+        parser = _PipelinedCometDParser(
+            on_request=partial(self._handle_pipelined_cometd_request, cometd_client),
+            on_close=streamer.cancel,
+        )
+        request.protocol.set_parser(cast("Any", parser))
         try:
-            while True:
-                # make sure we always send an array of messages
-                msg = [await cometd_client.queue.get()]
-                try:
-                    chunk = json.dumps(msg).encode("utf8")
-                    await resp.write(chunk)
-                    cometd_client.last_seen = int(time.time())
-                except (
-                    ConnectionResetError,
-                    ConnectionError,
-                    BrokenPipeError,
-                    RuntimeError,
-                ):
-                    break
+            await streamer
         except asyncio.CancelledError:
             pass
         finally:
             # Clean up the client when the streaming connection ends
-            logger.debug("CometD streaming connection ended for client: %s", clientid)
+            clientid = cometd_client.client_id
+            self.logger.getChild("cometd").debug(
+                "CometD streaming connection ended for client: %s", clientid
+            )
             if clientid in self._cometd_clients:
                 client = self._cometd_clients.pop(clientid)
                 empty_queue(client.queue)
@@ -1527,6 +1538,33 @@ class SlimProtoCLI:
 
             await asyncio.sleep(60)
 
+    async def _stream_cometd_events(
+        self, resp: web.StreamResponse, client: CometDClient
+    ) -> None:
+        """Write the client's queued messages to its open stream until it fails."""
+        while True:
+            # make sure we always send an array of messages
+            msg = [await client.queue.get()]
+            try:
+                await resp.write(json.dumps(msg).encode("utf8"))
+                client.last_seen = int(time.time())
+            except (
+                ConnectionResetError,
+                ConnectionError,
+                BrokenPipeError,
+                RuntimeError,
+            ):
+                return
+
+    def _handle_pipelined_cometd_request(
+        self, client: CometDClient, body: bytes
+    ) -> None:
+        """Queue the replies to a request sent on the client's open stream."""
+        _, response, _ = self._process_cometd_messages(json.loads(body))
+        for msg in response:
+            with suppress(asyncio.QueueFull):
+                client.queue.put_nowait(cast("CometDResponse", msg))
+
 
 def dict_to_strings(source: dict) -> list[str]:
     """Convert dict to key:value strings (used in slimproto cli)."""
@@ -1679,3 +1717,36 @@ def create_player_item(playerindex: int, player: SlimClient) -> PlayerItem:
         "seq_no": str(player.extra_data["seq_no"]),
         "ip": player.device_address,
     }
+
+
+class _PipelinedCometDParser:
+    """Split the CometD requests a streaming client sends on its open connection."""
+
+    def __init__(
+        self, on_request: Callable[[bytes], None], on_close: Callable[[], object]
+    ) -> None:
+        """Initialize."""
+        self._on_request = on_request
+        self._on_close = on_close
+        self._buffer = b""
+
+    def feed_data(self, data: bytes) -> tuple[bool, bytes]:
+        """Hand each complete request body over; True closes the connection."""
+        self._buffer += data
+        while (head_end := self._buffer.find(b"\r\n\r\n")) != -1:
+            head = self._buffer[:head_end]
+            if not head.startswith(b"POST /cometd "):
+                self._on_close()
+                return True, b""
+            length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+            body_end = head_end + 4 + (int(length.group(1)) if length else 0)
+            if len(self._buffer) < body_end:
+                break
+            body = self._buffer[head_end + 4 : body_end]
+            self._buffer = self._buffer[body_end:]
+            self._on_request(body)
+        return False, b""
+
+    def feed_eof(self) -> None:
+        """Handle the client closing the connection."""
+        self._on_close()
