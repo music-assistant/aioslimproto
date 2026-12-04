@@ -155,6 +155,11 @@ def parse_args(raw_values: list[SlimCLIScalar]) -> tuple[ArgsType, KwargsType]:
     return (args, kwargs)
 
 
+def _reported_volume(player: SlimClient) -> int:
+    """Return the volume to report: negative while the player is muted, as LMS does."""
+    return -player.volume_level if player.muted else player.volume_level
+
+
 class SlimProtoCLI:
     """Basic implementation of CLI control for SlimProto players."""
 
@@ -969,7 +974,7 @@ class SlimProtoCLI:
             ),
             "sync_master": "",
             "sync_slaves": "",
-            "mixer volume": player.volume_level,
+            "mixer volume": _reported_volume(player),
             "player_ip": player.device_address,
             **({"playlist_cur_index": 0} if playlist_items else {}),
             "playlist_tracks": len(playlist_items),
@@ -1118,11 +1123,19 @@ class SlimProtoCLI:
         if not player:
             return None
         # <playerid> mixer volume <0 .. 100|-100 .. +100|?>
+        if subcommand == "volume" and arg == "?":
+            return str(_reported_volume(player))
+        if subcommand == "volume" and player.muted:
+            if isinstance(arg, int) and arg == -player.volume_level:
+                # a client repeating the negative volume it was told, as a Squeezebox Radio does
+                # after it reconnects: the player stays as it is
+                return None
+            # like LMS: a muted player is unmuted by a volume change, and a relative change
+            # then applies to the level it held
+            await player.mute(muted=False)
         if subcommand == "volume" and isinstance(arg, int) and arg >= 0:
             await player.volume_set(arg)
             return None
-        if subcommand == "volume" and arg == "?":
-            return str(player.volume_level)
         if subcommand == "volume" and isinstance(arg, str) and "+" in arg:
             volume_level = min(100, player.volume_level + int(arg.split("+")[1]))
             await player.volume_set(volume_level)
