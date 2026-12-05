@@ -2246,6 +2246,108 @@ class TestHeadlessSqueezeEsp32:
         assert client.min_sync_adjust == 10
 
 
+class TestPlayerFormats:
+    """A player's codecs and max sample rate: as reported, else known for its model."""
+
+    @staticmethod
+    async def _connect(
+        client: SlimClient, device_id: int, capabilities: bytes = b""
+    ) -> None:
+        """Process a HELO for `device_id` that ends with `capabilities`."""
+        client.send_frame = AsyncMock()
+        header = bytes([device_id, 0]) + b"\xaa\xbb\xcc\xdd\xee\xff" + bytes(28)
+        await client._process_helo(header + capabilities)  # noqa: SLF001
+        client.disconnect()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("device_id", "what", "codecs", "max_sample_rate"),
+        [
+            (2, "Squeezebox", ["aif", "pcm", "mp3"], 48000),
+            (4, "Squeezebox2/Classic", ["ogg", "flc", "aif", "pcm", "mp3"], 48000),
+            (5, "Transporter", ["ogg", "flc", "aif", "pcm", "mp3"], 96000),
+            (7, "Receiver", ["ogg", "flc", "aif", "pcm", "mp3"], 48000),
+            (10, "Boom", ["ogg", "flc", "aif", "pcm", "mp3"], 48000),
+        ],
+    )
+    async def test_hardware_without_capabilities_gets_the_lms_formats(
+        self,
+        client: SlimClient,
+        device_id: int,
+        what: str,
+        codecs: list[str],
+        max_sample_rate: int,
+    ) -> None:
+        """Hardware that reports no formats gets those LMS hardcodes for it."""
+        await self._connect(client, device_id)
+
+        assert client.supported_codecs == codecs, what
+        assert client.max_sample_rate == max_sample_rate, what
+
+    @pytest.mark.asyncio
+    async def test_reported_formats_win(self, client: SlimClient) -> None:
+        """Codecs and a max sample rate in the HELO replace the known ones."""
+        await self._connect(client, 10, b"MaxSampleRate=44100,mp3")
+
+        assert client.supported_codecs == ["mp3"]
+        assert int(client.max_sample_rate) == 44100
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("device_id", "capabilities", "codecs", "max_sample_rate"),
+        [
+            (
+                12,
+                b"Model=squeezelite,MaxSampleRate=192000,aac,ogg,flc,aif,pcm,mp3",
+                ["aac", "ogg", "flc", "aif", "pcm", "mp3"],
+                192000,
+            ),
+            (
+                9,
+                b"Model=baby,alc,aac,ogg,ogf,flc,aif,pcm,mp3,MaxSampleRate=48000",
+                ["alc", "aac", "ogg", "ogf", "flc", "aif", "pcm", "mp3"],
+                48000,
+            ),
+        ],
+    )
+    async def test_players_with_capabilities_keep_them(
+        self,
+        client: SlimClient,
+        device_id: int,
+        capabilities: bytes,
+        codecs: list[str],
+        max_sample_rate: int,
+    ) -> None:
+        """Squeezelite and SqueezePlay players get the formats they report."""
+        await self._connect(client, device_id, capabilities)
+
+        assert client.supported_codecs == codecs
+        assert int(client.max_sample_rate) == max_sample_rate
+
+    @pytest.mark.asyncio
+    async def test_unknown_device_gets_the_generic_fallback(
+        self, client: SlimClient
+    ) -> None:
+        """A device type without known formats gets pcm and mp3 up to 96kHz."""
+        await self._connect(client, 99)
+
+        assert client.device_type == "unknown device"
+        assert client.supported_codecs == ["pcm", "mp3"]
+        assert client.max_sample_rate == 96000
+
+    @pytest.mark.asyncio
+    async def test_boom_plays_flac_without_a_warning(
+        self, live_client: SlimClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The Boom's FLAC support is known, so a FLAC stream raises no warning."""
+        await self._connect(live_client, 10)
+
+        with caplog.at_level(logging.WARNING):
+            await live_client.play_url(url="http://127.0.0.1:8080/track.flac")
+
+        assert "did not report support" not in caplog.text
+
+
 def _led_colors(client: SlimClient) -> list[int]:
     """Return the colors of the ledc frames sent, in order."""
     send_frame = cast("AsyncMock", client.send_frame)

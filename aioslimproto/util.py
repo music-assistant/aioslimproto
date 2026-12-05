@@ -8,8 +8,6 @@ import socket
 from typing import Any
 from urllib.parse import parse_qsl
 
-from .const import FALLBACK_CODECS
-
 
 def get_ip() -> str:
     """Get primary IP-address for this host."""
@@ -69,11 +67,12 @@ def parse_capabilities(helo_data: bytes) -> dict[str, Any]:
         info = helo_data[36:].decode()
         params = dict(parse_qsl(info.replace(",", "&")))
         # try to parse codecs which are hidden in the connection string
-        params["SupportedCodecs"] = [
+        if codecs := [
             codec
             for codec in ("alc", "aac", "ogg", "ogf", "flc", "aif", "pcm", "mp3")
             if codec in info
-        ] or FALLBACK_CODECS
+        ]:
+            params["SupportedCodecs"] = codecs
     except Exception as exc:
         # I have no idea if this message is the same for all device types
         # so a big try..except around it
