@@ -509,6 +509,108 @@ class TestMixerVolumeCommand:
         cast("Mock", dummy_player.volume_set).assert_called_once_with(25.5)
 
 
+class TestMutedPlayerVolume:
+    """A muted player reports a negative volume, and a volume change unmutes it."""
+
+    @staticmethod
+    def _cli(dummy_player: SlimClient) -> SlimProtoCLI:
+        server = cast(
+            "SlimServer",
+            SimpleNamespace(
+                logger=logging.getLogger(),
+                players=[dummy_player],
+                get_player=lambda player_id: (
+                    dummy_player if player_id == "a5:41:d2:cd:cd:05" else None
+                ),
+            ),
+        )
+        return SlimProtoCLI(server)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("muted", "expected"), [(False, 50), (True, -50)])
+    async def test_the_status_reports_a_muted_volume_negative(
+        self, dummy_player: SlimClient, *, muted: bool, expected: int
+    ) -> None:
+        """A client tells a mute from an unmute by the sign of the volume it holds."""
+        dummy_player.muted = muted  # type: ignore[misc]
+
+        status = await self._cli(dummy_player)._handle_status(  # noqa: SLF001
+            dummy_player.player_id, "-", 2
+        )
+
+        assert status["mixer volume"] == expected
+
+    @pytest.mark.asyncio
+    async def test_the_volume_query_of_a_muted_player_is_negative(
+        self, writer: Mock, dummy_player: SlimClient
+    ) -> None:
+        """`mixer volume ?` answers as the status does."""
+        dummy_player.muted = True  # type: ignore[misc]
+
+        response = await send_cli_command(
+            self._cli(dummy_player), writer, "a5:41:d2:cd:cd:05 mixer volume ?"
+        )
+
+        assert response == encode_response(
+            "a5:41:d2:cd:cd:05", "mixer", "volume", "-50"
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_absolute_volume_unmutes_first(
+        self, writer: Mock, dummy_player: SlimClient
+    ) -> None:
+        """The unmute press of a client is a volume set to the level it held."""
+        dummy_player.muted = True  # type: ignore[misc]
+
+        await send_cli_command(
+            self._cli(dummy_player), writer, "a5:41:d2:cd:cd:05 mixer volume 50"
+        )
+
+        cast("Mock", dummy_player.mute).assert_awaited_once_with(muted=False)
+        cast("Mock", dummy_player.volume_set).assert_awaited_once_with(50)
+
+    @pytest.mark.asyncio
+    async def test_a_client_repeating_the_negative_volume_it_was_told_changes_nothing(
+        self, writer: Mock, dummy_player: SlimClient
+    ) -> None:
+        """A Squeezebox Radio sends the negative volume back when it reconnects."""
+        dummy_player.muted = True  # type: ignore[misc]
+
+        await send_cli_command(
+            self._cli(dummy_player), writer, "a5:41:d2:cd:cd:05 mixer volume -50"
+        )
+
+        cast("Mock", dummy_player.mute).assert_not_awaited()
+        cast("Mock", dummy_player.volume_set).assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("command", "expected"), [("+10", 60), ("-10", 40)])
+    async def test_a_relative_volume_of_a_muted_player_applies_to_the_level_it_held(
+        self, writer: Mock, dummy_player: SlimClient, command: str, expected: int
+    ) -> None:
+        """The player is unmuted, and the change is made to the level it returns to."""
+        dummy_player.muted = True  # type: ignore[misc]
+
+        await send_cli_command(
+            self._cli(dummy_player), writer, f"a5:41:d2:cd:cd:05 mixer volume {command}"
+        )
+
+        cast("Mock", dummy_player.mute).assert_awaited_once_with(muted=False)
+        cast("Mock", dummy_player.volume_set).assert_awaited_once_with(expected)
+
+    @pytest.mark.asyncio
+    async def test_a_player_that_is_not_muted_keeps_its_mute_on_a_volume_change(
+        self, writer: Mock, dummy_player: SlimClient
+    ) -> None:
+        """Only a muted player is unmuted."""
+        await send_cli_command(
+            self._cli(dummy_player), writer, "a5:41:d2:cd:cd:05 mixer volume 75"
+        )
+
+        cast("Mock", dummy_player.mute).assert_not_awaited()
+        cast("Mock", dummy_player.volume_set).assert_awaited_once_with(75)
+
+
 class TestMixerMutingCommand:
     """Tests for the mixer muting command.
 
