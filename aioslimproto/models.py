@@ -123,6 +123,25 @@ SQUEEZEBOX2_PLAYER_TYPES: frozenset[str] = frozenset(
     }
 )
 
+# Codecs and max sample rate of the player types whose firmware reports none in its
+# HELO, as LMS hardcodes them: formats() of Squeezebox1.pm and Squeezebox2.pm (without
+# wma), which Transporter.pm, Receiver.pm and Boom.pm inherit, and
+# maxSupportedSamplerate() of Client.pm (48000) and Transporter.pm (96000).
+DEVICE_TYPE_CODECS: dict[str, list[str]] = {
+    "squeezebox": ["aif", "pcm", "mp3"],
+    "squeezebox2": ["ogg", "flc", "aif", "pcm", "mp3"],
+    "transporter": ["ogg", "flc", "aif", "pcm", "mp3"],
+    "receiver": ["ogg", "flc", "aif", "pcm", "mp3"],
+    "boom": ["ogg", "flc", "aif", "pcm", "mp3"],
+}
+DEVICE_TYPE_MAX_SAMPLE_RATE: dict[str, int] = {
+    "squeezebox": 48000,
+    "squeezebox2": 48000,
+    "transporter": 96000,
+    "receiver": 48000,
+    "boom": 48000,
+}
+
 
 def min_sync_adjust_for(device_type: str) -> int:
     """

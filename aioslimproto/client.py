@@ -44,6 +44,8 @@ from .errors import UnsupportedContentType
 from .models import (
     CODEC_MAPPING,
     DEVICE_TYPE,
+    DEVICE_TYPE_CODECS,
+    DEVICE_TYPE_MAX_SAMPLE_RATE,
     FORMAT_BYTE,
     PCM_SAMPLE_RATE,
     PCM_SAMPLE_SIZE,
@@ -249,12 +251,18 @@ class SlimClient:
     @property
     def max_sample_rate(self) -> int:
         """Return max sample rate supported by the player."""
-        return self._capabilities.get("MaxSampleRate", FALLBACK_SAMPLE_RATE)
+        return self._capabilities.get(
+            "MaxSampleRate",
+            DEVICE_TYPE_MAX_SAMPLE_RATE.get(self._device_type, FALLBACK_SAMPLE_RATE),
+        )
 
     @property
     def supported_codecs(self) -> list[str]:
         """Return supported codecs by the player."""
-        return self._capabilities.get("SupportedCodecs", FALLBACK_CODECS)
+        return self._capabilities.get(
+            "SupportedCodecs",
+            DEVICE_TYPE_CODECS.get(self._device_type, FALLBACK_CODECS),
+        )
 
     @property
     def firmware(self) -> str:
