@@ -656,6 +656,40 @@ class TestStaleRespIsIgnored:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "old_resp",
+        [_RESP_OK, b"HTTP/1.0 404 Not Found\r\n\r\n"],
+        ids=["ok", "not found"],
+    )
+    @pytest.mark.parametrize("stmc_seen", [True, False])
+    async def test_resp_of_a_stream_replaced_before_its_stmc_is_ignored(
+        self, live_client: SlimClient, old_resp: bytes, *, stmc_seen: bool
+    ) -> None:
+        """The STMc of a replaced stream leaves the RESP of that stream unhandled."""
+        if stmc_seen:
+            live_client._process_stat_stmc(b"")  # noqa: SLF001
+        await live_client.play_url(url=_TRACK_URL, mime_type="audio/wav")
+        await live_client.play_url(url=_NEXT_URL, mime_type="audio/wav")
+        live_client.send_frame = AsyncMock()
+
+        # the player only now takes up the first stream, and gets its response
+        live_client._process_stat_stmc(b"")  # noqa: SLF001
+        await live_client._process_resp(old_resp)  # noqa: SLF001
+
+        live_client.send_frame.assert_not_called()
+        assert live_client.state == PlayerState.BUFFERING
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _NEXT_URL
+
+        live_client._process_stat_stmc(b"")  # noqa: SLF001
+        await live_client._process_resp(_RESP_OK)  # noqa: SLF001
+
+        assert live_client.send_frame.await_args_list == [
+            call(b"codc", b"p1321"),
+            call(b"cont", _CONT_PAYLOAD),
+        ]
+
+    @pytest.mark.asyncio
     async def test_player_without_stmc_still_gets_cont(
         self, live_client: SlimClient
     ) -> None:
@@ -715,6 +749,23 @@ class TestStaleEndOfPlaybackIsIgnored:
         assert live_client.current_media is not None
         assert live_client.current_media.url == _TRACK_URL
         assert await self._listed_tracks(live_client) == ["Two"]
+
+    @pytest.mark.asyncio
+    async def test_the_end_of_a_stream_replaced_before_its_stmc_keeps_the_new_stream(
+        self, live_client: SlimClient
+    ) -> None:
+        """An STMu after the STMc of a replaced stream leaves the stream after it."""
+        await self._play_first_track(live_client)
+
+        await live_client.play_url(url=_NEXT_URL, metadata={"title": "Two"})
+        await live_client.play_url(url=_TRACK_URL, metadata={"title": "Three"})
+        await self._report(live_client, b"STMc", b"STMd", b"STMu")
+        await self._report(live_client, b"STMc", b"STMs")
+
+        assert live_client.state == PlayerState.PLAYING
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _TRACK_URL
+        assert await self._listed_tracks(live_client) == ["Three"]
 
     @pytest.mark.asyncio
     async def test_the_end_of_a_stream_that_never_started_stops_the_player(
@@ -1144,6 +1195,17 @@ class TestShortStreamStarts:
         slim_client, _ = player
         slim_client._stmc_seen = stmc_seen  # noqa: SLF001
         await self._play_and_receive(player, _frame(b"DSCO", b"\x00"))
+
+        assert not self._unpaused(slim_client)
+
+    @pytest.mark.asyncio
+    async def test_end_of_a_stream_replaced_before_its_stmc_is_ignored(
+        self, player: tuple[SlimClient, asyncio.StreamReader]
+    ) -> None:
+        """The end of a stream that was replaced before its STMc starts nothing."""
+        slim_client, _ = player
+        await slim_client.play_url(url=_NEXT_URL)
+        await self._play_and_receive(player, _stat(b"STMc"), _frame(b"DSCO", b"\x00"))
 
         assert not self._unpaused(slim_client)
 

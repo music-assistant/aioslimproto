@@ -141,9 +141,10 @@ class SlimClient:
         # ignore trailing STMt heartbeats of the flushed stream so elapsed_time
         # doesn't keep reporting the previous position (e.g. right after a seek)
         self._awaiting_stream_start: bool = False
-        # set while a new stream (strm-s) awaits its STMc; the player sends the new
-        # stream's RESP only after that STMc, so a RESP before it is stale
-        self._awaiting_stmc: bool = False
+        # the streams (strm-s) the player has not answered with an STMc yet; it sends
+        # the RESP of a stream only after that stream's STMc, so a RESP that arrives
+        # while one is open is stale
+        self._unconfirmed_streams: int = 0
         # the stale RESP guard only applies to players known to send STMc
         self._stmc_seen: bool = False
         # set once the current stream's STMc arrived; any end of stream (DSCO)
@@ -755,7 +756,7 @@ class SlimClient:
         )
         self._auto_play = autostart
         self._start_held = not autostart and self._state == PlayerState.PAUSED
-        self._awaiting_stmc = self._stmc_seen
+        self._unconfirmed_streams += 1
         self._stream_stmc = False
         await self._send_strm(
             command=b"s",
@@ -1221,13 +1222,19 @@ class SlimClient:
         self.logger.debug("AUDg received - %s", data)
         # Some players may send this as acknowledge of volume change (audg command).
 
+    @property
+    def _awaiting_stmc(self) -> bool:
+        """Return whether the newest stream still awaits its STMc from the player."""
+        return self._stmc_seen and self._unconfirmed_streams > 0
+
     def _process_stat_stmc(self, data: bytes) -> None:
         """Process incoming stat STMc message (connected)."""
         self.logger.debug("STMc received - connected.")
         # srtm-s command received. Guaranteed to be the first response to an strm-s.
         self._stmc_seen = True
-        self._awaiting_stmc = False
-        self._stream_stmc = True
+        self._unconfirmed_streams = max(self._unconfirmed_streams - 1, 0)
+        # the STMc of a stream that was replaced since leaves the newest one unconfirmed
+        self._stream_stmc = self._unconfirmed_streams == 0
 
     def _process_stat_stmd(self, data: bytes) -> None:
         """Process incoming stat STMd message (decoder ready)."""
