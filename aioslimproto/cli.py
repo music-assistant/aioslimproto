@@ -86,6 +86,8 @@ class SlimCLICommand:
     command: str
     args: list[SlimCLIScalar]
     kwargs: dict[str, SlimCLIScalar]
+    # the IP address the command was sent from, None when it is not known
+    sender_address: str | None = None
 
 
 SlimCLICommandHandler = Callable[
@@ -103,6 +105,8 @@ class CometDClient:
 
     client_id: str
     player_id: str = ""
+    # the IP address the client sent its last request from
+    address: str | None = None
     queue: asyncio.Queue[CometDResponse] = field(
         default_factory=lambda: asyncio.Queue(maxsize=50)
     )
@@ -296,6 +300,8 @@ class SlimProtoCLI:
         # https://raw.githubusercontent.com/Logitech/slimserver/public/7.8/HTML/EN/html/docs/cli-api.html
         # https://github.com/elParaguayo/LMS-CLI-Documentation/blob/master/LMS-CLI.md
         self.logger.debug("Client connected on Telnet CLI")
+        peername = writer.get_extra_info("peername")
+        sender_address = peername[0] if peername else None
         try:
             while True:
                 raw_request = await reader.readline()
@@ -321,6 +327,7 @@ class SlimProtoCLI:
                     command=command,
                     args=args,
                     kwargs=kwargs,
+                    sender_address=sender_address,
                 )
                 self.logger.debug(
                     "Handling CLI-request (player: %s command: %s - args: %s - kwargs: %s)",
@@ -441,7 +448,7 @@ class SlimProtoCLI:
         """Handle request on JSON-RPC endpoint."""
         command_msg: CommandMessage = await request.json()
         self.logger.debug("Received request: %s", command_msg)
-        cmd_result = await self._handle_command(command_msg["params"])
+        cmd_result = await self._handle_command(command_msg["params"], request.remote)
         if cmd_result is None:
             result: CommandErrorMessage = {
                 **command_msg,
@@ -456,9 +463,14 @@ class SlimProtoCLI:
         return web.json_response(result)
 
     def _process_cometd_messages(
-        self, json_msg: list[dict[str, Any]]
+        self, json_msg: list[dict[str, Any]], sender_address: str | None = None
     ) -> tuple[CometDClient | None, list[dict[str, Any]], str | None]:
-        """Return the client to stream to (None if final), replies, connection type."""
+        """
+        Return the client to stream to (None if final), replies, connection type.
+
+        :param json_msg: The CometD messages of one request.
+        :param sender_address: The IP address the request was sent from, if known.
+        """
         logger = self.logger.getChild("cometd")
         # ruff: noqa: PLR0915
         clientid: str = ""
@@ -535,6 +547,8 @@ class SlimProtoCLI:
             # get the cometd_client object for the clientid
             cometd_client = self._cometd_clients[clientid]
             cometd_client.last_seen = int(time.time())
+            if sender_address:
+                cometd_client.address = sender_address
 
             if channel == "/meta/handshake":
                 # handshake message
@@ -734,7 +748,7 @@ class SlimProtoCLI:
         """
         json_msg: list[dict[str, Any]] = await request.json()
         cometd_client, response, connection_type = self._process_cometd_messages(
-            json_msg
+            json_msg, request.remote
         )
         if cometd_client is None:
             return web.json_response(response)
@@ -823,7 +837,9 @@ class SlimProtoCLI:
 
         async def _handle() -> None:
             try:
-                result = await self._handle_command(cometd_request["data"]["request"])
+                result = await self._handle_command(
+                    cometd_request["data"]["request"], client.address
+                )
                 with suppress(asyncio.QueueFull):
                     client.queue.put_nowait(
                         {
@@ -844,8 +860,17 @@ class SlimProtoCLI:
 
         asyncio.create_task(_handle())
 
-    async def _handle_command(self, params: tuple[str, list[SlimCLIScalar]]) -> Any:
-        """Handle a JSON-RPC or CometD command."""
+    async def _handle_command(
+        self,
+        params: tuple[str, list[SlimCLIScalar]],
+        sender_address: str | None = None,
+    ) -> Any:
+        """
+        Handle a JSON-RPC or CometD command.
+
+        :param params: The player id and the command with its arguments.
+        :param sender_address: The IP address the command was sent from, if known.
+        """
         # Slim request handler
         # {"method":"slim.request","id":1,"params":["aa:aa:ca:5a:94:4c",["status","-", 2, "tags:xcfldatgrKN"]]}
         self.logger.debug("Handling request: %s", str(params))
@@ -857,6 +882,7 @@ class SlimProtoCLI:
             command=command,
             args=args,
             kwargs=kwargs,
+            sender_address=sender_address,
         )
         if (
             player_id

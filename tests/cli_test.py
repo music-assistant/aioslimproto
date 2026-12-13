@@ -32,6 +32,7 @@ def writer() -> Mock:
     result.drain = AsyncMock()
     result.is_closing.return_value = False
     result.wait_closed = AsyncMock()
+    result.get_extra_info.return_value = ("192.0.2.10", 50000)
     return result
 
 
@@ -823,6 +824,83 @@ class TestCommandHandler:
         )
 
         assert response == encode_response("a5:41:d2:cd:cd:05", "mixer", "volume", "50")
+
+    @pytest.mark.asyncio
+    async def test_legacy_cli_command_carries_its_sender(
+        self, writer: Mock, dummy_server: SlimServer
+    ) -> None:
+        """Should tell the handler which address a legacy CLI command came from."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+
+        await send_cli_command(cli, writer, "a5:41:d2:cd:cd:05 mixer volume 30")
+
+        assert handler.call_args.args[0].sender_address == "192.0.2.10"
+
+    @pytest.mark.asyncio
+    async def test_jsonrpc_command_carries_its_sender(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should tell the handler which address a JSON-RPC command came from."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        message = {
+            "id": 1,
+            "method": "slim.request",
+            "params": ["a5:41:d2:cd:cd:05", ["mixer", "volume", 30]],
+        }
+
+        await cli._handle_jsonrpc_client(  # noqa: SLF001
+            Mock(json=AsyncMock(return_value=message), remote="192.0.2.20")
+        )
+
+        assert handler.call_args.args[0].sender_address == "192.0.2.20"
+
+    @pytest.mark.asyncio
+    async def test_cometd_command_carries_the_address_of_its_client(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should tell the handler which address a CometD client sent a request from."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        handshake = await cli._handle_cometd_client(  # noqa: SLF001
+            Mock(
+                json=AsyncMock(
+                    return_value=[{"channel": "/meta/handshake", "id": "1"}]
+                ),
+                remote="192.0.2.30",
+            )
+        )
+        clientid = json.loads(handshake.text)[0]["clientId"]
+        request = [
+            {
+                "channel": "/slim/request",
+                "id": "2",
+                "data": {
+                    "request": ["a5:41:d2:cd:cd:05", ["mixer", "volume", 30]],
+                    "response": f"/{clientid}/slim/request",
+                },
+            }
+        ]
+
+        await cli._handle_cometd_client(  # noqa: SLF001
+            Mock(json=AsyncMock(return_value=request), remote="192.0.2.30")
+        )
+        await asyncio.sleep(0)
+
+        assert handler.call_args.args[0].sender_address == "192.0.2.30"
+
+    @pytest.mark.asyncio
+    async def test_command_without_a_known_sender(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should leave the sender open for a command without a known address."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+
+        await cli._handle_command(("a5:41:d2:cd:cd:05", ["mixer", "volume", 30]))  # noqa: SLF001
+
+        assert handler.call_args.args[0].sender_address is None
 
 
 async def send_jsonrpc_request(cli: SlimProtoCLI, request: list) -> dict:
