@@ -21,7 +21,7 @@ from aioslimproto.cli import (
     playlist_item_from_media_details,
 )
 from aioslimproto.client import SlimClient
-from aioslimproto.models import EventType, MediaDetails, PlayerState
+from aioslimproto.models import EventType, MediaDetails, PlayerState, SlimEvent
 from aioslimproto.server import SlimServer
 
 
@@ -911,6 +911,33 @@ class TestCommandHandler:
         await asyncio.sleep(0)
 
         assert handler.call_args.args[0].sender_address == "192.0.2.40"
+
+    @pytest.mark.asyncio
+    async def test_cometd_subscription_run_again_has_no_sender(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should only name the sender for the run the client asked for itself."""
+        player_id = "a5:41:d2:cd:cd:05"
+        handler = AsyncMock(return_value={})
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        cli._cometd_clients["c1"] = CometDClient(client_id="c1", player_id=player_id)  # noqa: SLF001
+        subscribe = {
+            "channel": "/slim/subscribe",
+            "id": "2",
+            "data": {
+                "request": [player_id, ["status", "-", 1, "subscribe:60"]],
+                "response": f"/c1/slim/playerstatus/{player_id}",
+            },
+        }
+
+        cli._process_cometd_messages([subscribe], "192.0.2.30")  # noqa: SLF001
+        await asyncio.sleep(0)
+        # the player changed, so the server runs the subscription again
+        await cli._on_player_event(SlimEvent(EventType.PLAYER_UPDATED, player_id))  # noqa: SLF001
+        await asyncio.sleep(0)
+
+        senders = [call.args[0].sender_address for call in handler.call_args_list]
+        assert senders == ["192.0.2.30", None]
 
     @pytest.mark.asyncio
     async def test_command_without_a_known_sender(
