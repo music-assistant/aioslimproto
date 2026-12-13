@@ -856,11 +856,25 @@ class TestCommandHandler:
 
         assert handler.call_args.args[0].sender_address == "192.0.2.20"
 
+    @staticmethod
+    def _cometd_volume_request(clientid: str, msgid: str) -> list[dict[str, Any]]:
+        """Return a CometD request of the given client that sets a volume."""
+        return [
+            {
+                "channel": "/slim/request",
+                "id": msgid,
+                "data": {
+                    "request": ["a5:41:d2:cd:cd:05", ["mixer", "volume", 30]],
+                    "response": f"/{clientid}/slim/request",
+                },
+            }
+        ]
+
     @pytest.mark.asyncio
-    async def test_cometd_command_carries_the_address_of_its_client(
+    async def test_cometd_commands_carry_their_own_sender(
         self, dummy_server: SlimServer
     ) -> None:
-        """Should tell the handler which address a CometD client sent a request from."""
+        """Should tell the handler which address each CometD request came from."""
         handler = AsyncMock(return_value=None)
         cli = SlimProtoCLI(dummy_server, command_handler=handler)
         handshake = await cli._handle_cometd_client(  # noqa: SLF001
@@ -872,23 +886,31 @@ class TestCommandHandler:
             )
         )
         clientid = json.loads(handshake.text)[0]["clientId"]
-        request = [
-            {
-                "channel": "/slim/request",
-                "id": "2",
-                "data": {
-                    "request": ["a5:41:d2:cd:cd:05", ["mixer", "volume", 30]],
-                    "response": f"/{clientid}/slim/request",
-                },
-            }
-        ]
 
-        await cli._handle_cometd_client(  # noqa: SLF001
-            Mock(json=AsyncMock(return_value=request), remote="192.0.2.30")
-        )
+        # two requests of one session, both in before either is handled
+        for msgid, address in (("2", "192.0.2.30"), ("3", "192.0.2.31")):
+            cli._process_cometd_messages(  # noqa: SLF001
+                self._cometd_volume_request(clientid, msgid), address
+            )
         await asyncio.sleep(0)
 
-        assert handler.call_args.args[0].sender_address == "192.0.2.30"
+        senders = [call.args[0].sender_address for call in handler.call_args_list]
+        assert senders == ["192.0.2.30", "192.0.2.31"]
+
+    @pytest.mark.asyncio
+    async def test_pipelined_cometd_command_carries_the_sender_of_its_stream(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should tell the handler which address an open stream's request came from."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        client = cli._cometd_clients["c1"] = CometDClient(client_id="c1")  # noqa: SLF001
+        body = json.dumps(self._cometd_volume_request("c1", "2")).encode()
+
+        cli._handle_pipelined_cometd_request(client, "192.0.2.40", body)  # noqa: SLF001
+        await asyncio.sleep(0)
+
+        assert handler.call_args.args[0].sender_address == "192.0.2.40"
 
     @pytest.mark.asyncio
     async def test_command_without_a_known_sender(

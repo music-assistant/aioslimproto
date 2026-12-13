@@ -105,8 +105,6 @@ class CometDClient:
 
     client_id: str
     player_id: str = ""
-    # the IP address the client sent its last request from
-    address: str | None = None
     queue: asyncio.Queue[CometDResponse] = field(
         default_factory=lambda: asyncio.Queue(maxsize=50)
     )
@@ -547,8 +545,6 @@ class SlimProtoCLI:
             # get the cometd_client object for the clientid
             cometd_client = self._cometd_clients[clientid]
             cometd_client.last_seen = int(time.time())
-            if sender_address:
-                cometd_client.address = sender_address
 
             if channel == "/meta/handshake":
                 # handshake message
@@ -672,7 +668,9 @@ class SlimProtoCLI:
                     cometd_msg
                 )
                 # Return one-off result now, rest is handled by the subscription logic
-                self._handle_cometd_client_request(cometd_client, cometd_msg)
+                self._handle_cometd_client_request(
+                    cometd_client, cometd_msg, sender_address
+                )
 
             elif channel == "/slim/unsubscribe":
                 # ruff: noqa: E501, ERA001
@@ -723,7 +721,9 @@ class SlimProtoCLI:
                             "successful": True,
                         },
                     )
-                    self._handle_cometd_client_request(cometd_client, cometd_msg)
+                    self._handle_cometd_client_request(
+                        cometd_client, cometd_msg, sender_address
+                    )
             else:
                 logger.warning("Unhandled channel %s", channel)
                 # always reply with the (default) response to every message
@@ -805,7 +805,9 @@ class SlimProtoCLI:
         # aiohttp dispatches a pipelined request only after this handler returns, so
         # read them ourselves and answer on the open stream, like LMS does.
         parser = _PipelinedCometDParser(
-            on_request=partial(self._handle_pipelined_cometd_request, cometd_client),
+            on_request=partial(
+                self._handle_pipelined_cometd_request, cometd_client, request.remote
+            ),
             on_close=streamer.cancel,
         )
         request.protocol.set_parser(cast("Any", parser))
@@ -828,17 +830,22 @@ class SlimProtoCLI:
         self,
         client: CometDClient,
         cometd_request: dict[str, Any],
+        sender_address: str | None = None,
     ) -> None:
         """
         Handle CometD request on the json CLI.
 
         https://github.com/Logitech/slimserver/blob/public/8.4/Slim/Web/Cometd.pm
+
+        :param client: The CometD client that gets the answer.
+        :param cometd_request: The request, or the subscription that is run again.
+        :param sender_address: The IP address the request was sent from, if known.
         """
 
         async def _handle() -> None:
             try:
                 result = await self._handle_command(
-                    cometd_request["data"]["request"], client.address
+                    cometd_request["data"]["request"], sender_address
                 )
                 with suppress(asyncio.QueueFull):
                     client.queue.put_nowait(
@@ -1596,10 +1603,16 @@ class SlimProtoCLI:
                 return
 
     def _handle_pipelined_cometd_request(
-        self, client: CometDClient, body: bytes
+        self, client: CometDClient, sender_address: str | None, body: bytes
     ) -> None:
-        """Queue the replies to a request sent on the client's open stream."""
-        _, response, _ = self._process_cometd_messages(json.loads(body))
+        """
+        Queue the replies to a request sent on the client's open stream.
+
+        :param client: The CometD client the stream belongs to.
+        :param sender_address: The IP address the stream was opened from, if known.
+        :param body: The request as it came in on the stream.
+        """
+        _, response, _ = self._process_cometd_messages(json.loads(body), sender_address)
         for msg in response:
             with suppress(asyncio.QueueFull):
                 client.queue.put_nowait(cast("CometDResponse", msg))
