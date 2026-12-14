@@ -7,7 +7,7 @@ import logging
 import time
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import quote
 
 import aiohttp
@@ -1190,6 +1190,51 @@ class TestCometDLongPollWait:
         assert elapsed < self._MAX_ACCEPTABLE_SECONDS, (
             f"took {elapsed:.1f}s - hit the 30s long-poll wait."
         )
+
+    @pytest.mark.asyncio
+    async def test_id_less_slim_request_is_executed_without_a_reply(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """An id-less /slim/request, like SqueezePlay's server switch, still runs."""
+        cli = SlimProtoCLI(dummy_server)
+        handled = asyncio.Event()
+        received: list[tuple[str, list[Any]]] = []
+
+        async def handle_command(
+            params: tuple[str, list[Any]],
+            sender_address: str | None = None,  # noqa: ARG001
+        ) -> dict[str, Any]:
+            received.append(params)
+            handled.set()
+            return {}
+
+        handshake_request = Mock(
+            json=AsyncMock(return_value=[{"channel": "/meta/handshake", "id": "1"}])
+        )
+        handshake_resp = await cli._handle_cometd_client(handshake_request)  # noqa: SLF001
+        clientid = json.loads(handshake_resp.text)[0]["clientId"]
+        cometd_client = cli._cometd_clients[clientid]  # noqa: SLF001
+
+        request = Mock(
+            json=AsyncMock(
+                return_value=[
+                    {
+                        "channel": "/slim/request",
+                        "data": {
+                            "request": ["aa:bb:cc:dd:ee:ff", ["connect", "10.0.0.2"]],
+                            "response": f"/{clientid}/slim/request",
+                        },
+                    }
+                ]
+            )
+        )
+        with patch.object(cli, "_handle_command", side_effect=handle_command):
+            await cli._handle_cometd_client(request)  # noqa: SLF001
+            await asyncio.wait_for(handled.wait(), timeout=2)
+            await asyncio.sleep(0)
+
+        assert received == [["aa:bb:cc:dd:ee:ff", ["connect", "10.0.0.2"]]]
+        assert cometd_client.queue.empty()
 
 
 class TestDisplayName:
