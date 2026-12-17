@@ -2,6 +2,8 @@
 
 import asyncio
 import sys
+import time
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -111,7 +113,7 @@ async def test_a_reconnecting_player_keeps_the_alarm_it_was_given() -> None:
     with patch("aioslimproto.server.SlimClient") as slim_client_cls:
         await server._create_client(Mock(), Mock())  # noqa: SLF001
     client_callback = slim_client_cls.call_args.args[2]
-    alarm = {"alarm_state": "set", "alarm_next": 1_800_000_000, "alarm_days": "1111111"}
+    alarm = _alarm(int(time.time()) + 3600)
     first = Mock(player_id=_PLAYER_ID, connected=True, alarm=alarm)
     client_callback(first, EventType.PLAYER_CONNECTED)
     client_callback(first, EventType.PLAYER_DISCONNECTED)
@@ -141,3 +143,39 @@ async def test_a_reconnecting_player_gets_no_alarm_it_cleared() -> None:
     await asyncio.sleep(0)
 
     second.restore_alarm.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True], ids=["cleared", "changed"])
+async def test_a_replaced_connection_hands_over_its_current_alarm(
+    *, changed: bool
+) -> None:
+    """Reconnect after an explicit disconnect uses the latest alarm setting."""
+    server = SlimServer(cli_port=None, cli_port_json=None, ip_address="127.0.0.1")
+    with patch("aioslimproto.server.SlimClient") as slim_client_cls:
+        await server._create_client(Mock(), Mock())  # noqa: SLF001
+    client_callback = slim_client_cls.call_args.args[2]
+    # Start with a normal outage to exercise the alarm cache.
+    older = _alarm(int(time.time()) + 3600)
+    first = Mock(player_id=_PLAYER_ID, connected=True, alarm=older)
+    client_callback(first, EventType.PLAYER_CONNECTED)
+    client_callback(first, EventType.PLAYER_DISCONNECTED)
+    second = Mock(player_id=_PLAYER_ID, connected=True)
+    client_callback(second, EventType.PLAYER_CONNECTED)
+    current = _alarm(int(time.time()) + 7200) if changed else None
+    second.alarm = current
+    second.connected = False
+
+    third = Mock(player_id=_PLAYER_ID, connected=True)
+    client_callback(third, EventType.PLAYER_CONNECTED)
+    await asyncio.sleep(0)
+
+    if changed:
+        third.restore_alarm.assert_called_once_with(current)
+    else:
+        third.restore_alarm.assert_not_called()
+
+
+def _alarm(next_at: int) -> dict[str, Any]:
+    """Return an alarm as SlimClient.alarm reports it."""
+    return {"alarm_state": "set", "alarm_next": next_at, "alarm_days": "1111111"}

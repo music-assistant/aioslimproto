@@ -1289,7 +1289,8 @@ class TestDeviceAlarm:
     async def test_the_alarm_outlives_the_connection_that_set_it(self) -> None:
         """What a client hands out is a copy, and a new client can be given it back."""
         first = self._client()
-        first.set_alarm(next_at=1_800_000_000, days="1111100")
+        next_at = int(time.time()) + 3600
+        first.set_alarm(next_at=next_at, days="1111100")
         handed_over = first.alarm
 
         assert handed_over is not None
@@ -1298,7 +1299,7 @@ class TestDeviceAlarm:
         second = self._client()
         assert second.alarm is None
         second.restore_alarm(first.alarm)
-        assert second.alarm_fields()["alarm_next"] == 1_800_000_000
+        assert second.alarm_fields()["alarm_next"] == next_at
         # and it can be handed back as nothing, which clears what a client carries
         second.restore_alarm(None)
         assert second.alarm_fields()["alarm_state"] == "none"
@@ -1369,6 +1370,15 @@ class TestDeviceAlarm:
 
         with pytest.raises(ValueError, match="seven characters"):
             client.set_alarm(next_at=int(time.time()) + 60, days=days)
+
+    @pytest.mark.asyncio
+    async def test_an_alarm_in_the_past_is_refused(self) -> None:
+        """A player ignores an alarm in the past, so setting one is a caller error."""
+        client = self._client()
+
+        with pytest.raises(ValueError, match="future"):
+            client.set_alarm(next_at=int(time.time()) - 60)
+        assert client.alarm is None
 
 
 class TestPushPopups:

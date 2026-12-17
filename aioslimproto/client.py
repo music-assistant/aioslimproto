@@ -568,20 +568,21 @@ class SlimClient:
         snooze_seconds: int = 540,
         timeout_seconds: int = 3600,
     ) -> None:
-        """Set the alarm this player keeps for itself.
+        """
+        Set the player's local alarm, which can ring even when disconnected.
 
-        A SqueezePlay player (Radio, Touch, Controller, Boom) runs its own alarm: an RTC
-        timer it arms itself, snooze, a weekday mask and a fallback tone when no audio
-        arrives. All it needs is the next time and the mask, which travel in the player
-        status document, see ``alarm_fields()``.
+        The server keeps the alarm across reconnects. After a process restart,
+        the host must set it again.
 
-        :param next_at: Unix time of the next alarm, in seconds; must lie in the
-            future, a player ignores an alarm in the past.
+        :param next_at: Future Unix timestamp in seconds.
         :param repeat: Let the player re-arm the next matching day by itself.
         :param days: Seven characters, Sunday first, ``1`` for a day it rings.
         :param snooze_seconds: How long the player snoozes when snooze is pressed.
         :param timeout_seconds: When the player silences an alarm nobody dismissed.
         """
+        if next_at <= time.time():
+            msg = "next_at must be in the future"
+            raise ValueError(msg)
         if len(days) != 7 or set(days) - {"0", "1"}:
             msg = f"days must be seven characters of 0 or 1, got {days!r}"
             raise ValueError(msg)
@@ -602,41 +603,21 @@ class SlimClient:
         self.signal_update()
 
     def clear_alarm(self) -> None:
-        """Clear the alarm this player keeps for itself.
-
-        The keys stay in the status document with ``alarm_state`` ``none``: that is what
-        disarms a player that is already armed, so the document keeps carrying it.
-        """
+        """Disarm the player's local alarm."""
         self._alarm = None
         self.signal_update()
 
     @property
     def alarm(self) -> dict[str, Any] | None:
-        """Return the alarm this player keeps for itself, None when it has none.
-
-        The alarm outlives the connection that set it (the player keeps it in its own
-        RTC), so the server hands it to the client of a reconnecting player, see
-        ``restore_alarm``.
-        """
+        """Return a copy of the configured alarm, or None if unset."""
         return None if self._alarm is None else dict(self._alarm)
 
     def restore_alarm(self, alarm: dict[str, Any] | None) -> None:
-        """Take over the alarm of a previous connection of this player.
-
-        A client is created per connection, so without this the status document of the
-        new connection would carry ``alarm_state`` ``none`` and disarm an alarm the
-        player was keeping through a Wi-Fi drop or a server restart.
-
-        :param alarm: The alarm that connection was given, as ``alarm`` reports it.
-        """
+        """Restore the alarm from this player's previous connection."""
         self._alarm = None if alarm is None else dict(alarm)
 
     def alarm_fields(self) -> dict[str, Any]:
-        """Return the alarm keys for the player status document.
-
-        :returns: ``alarm_state`` and, with an alarm set, its time, version, repeat and
-            weekday mask; snooze and timeout always, as a player reads them together.
-        """
+        """Return the alarm fields for the player status document."""
         if self._alarm is None:
             return {
                 "alarm_state": "none",

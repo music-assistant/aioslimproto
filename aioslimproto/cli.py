@@ -993,8 +993,6 @@ class SlimProtoCLI:
                 preset_loop.append(0)
             result = {
                 **result,
-                # last, so the alarm the player keeps for itself is what the applet reads
-                **player.alarm_fields(),
                 "count": len(playlist_items),
                 "offset": offset,
                 "base": {
