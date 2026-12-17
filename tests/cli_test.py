@@ -7,7 +7,7 @@ import logging
 import time
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import aiohttp
@@ -16,6 +16,7 @@ import pytest
 
 from aioslimproto.cli import (
     CometDClient,
+    SlimCLICommand,
     SlimProtoCLI,
     _drop_empty_quality_fields,
     playlist_item_from_media_details,
@@ -913,6 +914,49 @@ class TestCommandHandler:
         assert handler.call_args.args[0].sender_address == "192.0.2.40"
 
     @pytest.mark.asyncio
+    async def test_cometd_commands_carry_the_language_they_came_with(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Two requests in before either is handled each keep their own language."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        handshake = await cli._handle_cometd_client(  # noqa: SLF001
+            Mock(
+                json=AsyncMock(
+                    return_value=[{"channel": "/meta/handshake", "id": "1"}]
+                ),
+                headers={"Accept-Language": "de"},
+            )
+        )
+        clientid = json.loads(handshake.text)[0]["clientId"]
+
+        for msgid, language in (("2", "de"), ("3", "fr")):
+            cli._process_cometd_messages(  # noqa: SLF001
+                self._cometd_volume_request(clientid, msgid), None, language
+            )
+        await asyncio.sleep(0)
+
+        languages = [call.args[0].language for call in handler.call_args_list]
+        assert languages == ["de", "fr"]
+
+    @pytest.mark.asyncio
+    async def test_pipelined_cometd_command_carries_its_own_language(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """A request on an open stream keeps its own language, not the stream's."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        client = cli._cometd_clients["c1"] = CometDClient(  # noqa: SLF001
+            client_id="c1", language="de"
+        )
+        body = json.dumps(self._cometd_volume_request("c1", "2")).encode()
+
+        cli._handle_pipelined_cometd_request(client, None, body, "fr")  # noqa: SLF001
+        await asyncio.sleep(0)
+
+        assert handler.call_args.args[0].language == "fr"
+
+    @pytest.mark.asyncio
     async def test_cometd_subscription_run_again_has_no_sender(
         self, dummy_server: SlimServer
     ) -> None:
@@ -1196,18 +1240,15 @@ class TestCometDLongPollWait:
         self, dummy_server: SlimServer
     ) -> None:
         """An id-less /slim/request, like SqueezePlay's server switch, still runs."""
-        cli = SlimProtoCLI(dummy_server)
+        received: list[SlimCLICommand] = []
         handled = asyncio.Event()
-        received: list[tuple[str, list[Any]]] = []
 
-        async def handle_command(
-            params: tuple[str, list[Any]],
-            sender_address: str | None = None,  # noqa: ARG001
-        ) -> dict[str, Any]:
-            received.append(params)
+        def handle(command: SlimCLICommand) -> dict[str, Any]:
+            received.append(command)
             handled.set()
             return {}
 
+        cli = SlimProtoCLI(dummy_server, command_handler=handle)
         handshake_request = Mock(
             json=AsyncMock(return_value=[{"channel": "/meta/handshake", "id": "1"}])
         )
@@ -1228,13 +1269,84 @@ class TestCometDLongPollWait:
                 ]
             )
         )
-        with patch.object(cli, "_handle_command", side_effect=handle_command):
-            await cli._handle_cometd_client(request)  # noqa: SLF001
-            await asyncio.wait_for(handled.wait(), timeout=2)
-            await asyncio.sleep(0)
+        await cli._handle_cometd_client(request)  # noqa: SLF001
+        await asyncio.wait_for(handled.wait(), timeout=2)
+        await asyncio.sleep(0)
 
-        assert received == [["aa:bb:cc:dd:ee:ff", ["connect", "10.0.0.2"]]]
+        assert [(c.command, c.args) for c in received] == [("connect", ["10.0.0.2"])]
         assert cometd_client.queue.empty()
+
+    @pytest.mark.asyncio
+    async def test_a_command_carries_the_language_of_its_controller(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """A host can answer in the language of the controller, also later."""
+        received: list[SlimCLICommand] = []
+        handled = asyncio.Event()
+
+        def handle(command: SlimCLICommand) -> dict[str, Any]:
+            received.append(command)
+            handled.set()
+            return {}
+
+        cli = SlimProtoCLI(dummy_server, command_handler=handle)
+        handshake_resp = await cli._handle_cometd_client(  # noqa: SLF001
+            Mock(
+                json=AsyncMock(
+                    return_value=[{"channel": "/meta/handshake", "id": "1"}]
+                ),
+                headers={"Accept-Language": "de"},
+            )
+        )
+        clientid = json.loads(handshake_resp.text)[0]["clientId"]
+        request = Mock(
+            json=AsyncMock(
+                return_value=[
+                    {
+                        "channel": "/slim/request",
+                        "id": "2",
+                        "data": {
+                            "request": ["", ["menu", 0, 100]],
+                            "response": f"/{clientid}/slim/request",
+                        },
+                    }
+                ]
+            ),
+            # a request without the header keeps the language the client sent before
+            headers={},
+        )
+        await cli._handle_cometd_client(request)  # noqa: SLF001
+        await asyncio.wait_for(handled.wait(), timeout=2)
+
+        assert received[0].command == "menu"
+        assert received[0].language == "de"
+
+    @pytest.mark.asyncio
+    async def test_a_json_rpc_command_carries_the_language_of_its_controller(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """The JSON-RPC endpoint passes the header on as well."""
+        received: list[SlimCLICommand] = []
+
+        def handle(command: SlimCLICommand) -> dict[str, Any]:
+            received.append(command)
+            return {}
+
+        cli = SlimProtoCLI(dummy_server, command_handler=handle)
+        await cli._handle_jsonrpc_client(  # noqa: SLF001
+            Mock(
+                json=AsyncMock(
+                    return_value={
+                        "id": 1,
+                        "method": "slim.request",
+                        "params": ["", ["menu", 0, 10]],
+                    }
+                ),
+                headers={"Accept-Language": "fr"},
+            )
+        )
+
+        assert received[0].language == "fr"
 
 
 class TestDisplayName:
@@ -1907,13 +2019,17 @@ class TestCometDStreamingConnection:
     """A client keeping one streaming CometD connection open, as LMS serves it."""
 
     @staticmethod
-    async def _post(writer: asyncio.StreamWriter, messages: list[dict]) -> None:
+    async def _post(
+        writer: asyncio.StreamWriter, messages: list[dict], extra_headers: bytes = b""
+    ) -> None:
         """Send one POST /cometd on the connection, without waiting for its response."""
         body = json.dumps(messages).encode()
         writer.write(
             b"POST /cometd HTTP/1.1\r\nHost: test\r\n"
             b"Content-Type: text/json;charset=UTF-8\r\n"
-            b"Content-Length: %d\r\n\r\n" % len(body) + body
+            + extra_headers
+            + b"Content-Length: %d\r\n\r\n" % len(body)
+            + body
         )
         await writer.drain()
 
@@ -1975,6 +2091,40 @@ class TestCometDStreamingConnection:
             )
             async with asyncio.timeout(1):
                 await self._read_until(reader, b'"id": "3", "channel": "/meta/connect"')
+        finally:
+            writer.close()
+            await server.cli.stop()
+
+    async def test_a_pipelined_request_carries_its_accept_language(self) -> None:
+        """The header of a request sent on the open stream reaches the handler."""
+        server, _reader, writer, client_id = await self._open_stream()
+        received: list[SlimCLICommand] = []
+        handled = asyncio.Event()
+
+        def handle(command: SlimCLICommand) -> dict[str, Any]:
+            received.append(command)
+            handled.set()
+            return {}
+
+        server.cli.command_handler = handle
+        try:
+            await self._post(
+                writer,
+                [
+                    {
+                        "channel": "/slim/request",
+                        "id": "3",
+                        "data": {
+                            "request": ["", ["menu", 0, 100]],
+                            "response": f"/{client_id}/slim/request",
+                        },
+                    }
+                ],
+                b"Accept-Language: fr\r\n",
+            )
+            async with asyncio.timeout(1):
+                await handled.wait()
+            assert received[0].language == "fr"
         finally:
             writer.close()
             await server.cli.stop()

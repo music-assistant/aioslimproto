@@ -88,6 +88,8 @@ class SlimCLICommand:
     kwargs: dict[str, SlimCLIScalar]
     # the IP address the command was sent from, None when it is not known
     sender_address: str | None = None
+    # the Accept-Language of the controller (SqueezePlay: its locale, lowercase, as "de"), "" when unknown
+    language: str = ""
 
 
 SlimCLICommandHandler = Callable[
@@ -113,6 +115,8 @@ class CometDClient:
     meta_subscriptions: set[str] = field(default_factory=set)
     slim_subscriptions: dict[str, SlimSubscribeMessage] = field(default_factory=dict)
     streaming: bool = False
+    # the Accept-Language of the client's last request, also for the requests its subscriptions repeat
+    language: str = ""
 
 
 def parse_value(
@@ -446,7 +450,11 @@ class SlimProtoCLI:
         """Handle request on JSON-RPC endpoint."""
         command_msg: CommandMessage = await request.json()
         self.logger.debug("Received request: %s", command_msg)
-        cmd_result = await self._handle_command(command_msg["params"], request.remote)
+        cmd_result = await self._handle_command(
+            command_msg["params"],
+            request.remote,
+            request.headers.get("Accept-Language", ""),
+        )
         if cmd_result is None:
             result: CommandErrorMessage = {
                 **command_msg,
@@ -461,13 +469,17 @@ class SlimProtoCLI:
         return web.json_response(result)
 
     def _process_cometd_messages(
-        self, json_msg: list[dict[str, Any]], sender_address: str | None = None
+        self,
+        json_msg: list[dict[str, Any]],
+        sender_address: str | None = None,
+        language: str = "",
     ) -> tuple[CometDClient | None, list[dict[str, Any]], str | None]:
         """
         Return the client to stream to (None if final), replies, connection type.
 
         :param json_msg: The CometD messages of one request.
         :param sender_address: The IP address the request was sent from, if known.
+        :param language: The Accept-Language of the request, "" when it had none.
         """
         logger = self.logger.getChild("cometd")
         # ruff: noqa: PLR0915
@@ -545,6 +557,8 @@ class SlimProtoCLI:
             # get the cometd_client object for the clientid
             cometd_client = self._cometd_clients[clientid]
             cometd_client.last_seen = int(time.time())
+            if language:
+                cometd_client.language = language
 
             if channel == "/meta/handshake":
                 # handshake message
@@ -752,7 +766,7 @@ class SlimProtoCLI:
         """
         json_msg: list[dict[str, Any]] = await request.json()
         cometd_client, response, connection_type = self._process_cometd_messages(
-            json_msg, request.remote
+            json_msg, request.remote, request.headers.get("Accept-Language", "")
         )
         if cometd_client is None:
             return web.json_response(response)
@@ -845,11 +859,13 @@ class SlimProtoCLI:
         :param cometd_request: The request, or the subscription that is run again.
         :param sender_address: The IP address the request was sent from, if known.
         """
+        # taken now, as the next request of the client may change it before the command runs
+        language = client.language
 
         async def _handle() -> None:
             try:
                 result = await self._handle_command(
-                    cometd_request["data"]["request"], sender_address
+                    cometd_request["data"]["request"], sender_address, language
                 )
                 if not cometd_request.get("id"):
                     return
@@ -877,12 +893,14 @@ class SlimProtoCLI:
         self,
         params: tuple[str, list[SlimCLIScalar]],
         sender_address: str | None = None,
+        language: str = "",
     ) -> Any:
         """
         Handle a JSON-RPC or CometD command.
 
         :param params: The player id and the command with its arguments.
         :param sender_address: The IP address the command was sent from, if known.
+        :param language: The Accept-Language of the controller that sent it.
         """
         # Slim request handler
         # {"method":"slim.request","id":1,"params":["aa:aa:ca:5a:94:4c",["status","-", 2, "tags:xcfldatgrKN"]]}
@@ -896,6 +914,7 @@ class SlimProtoCLI:
             args=args,
             kwargs=kwargs,
             sender_address=sender_address,
+            language=language,
         )
         if (
             player_id
@@ -1609,7 +1628,11 @@ class SlimProtoCLI:
                 return
 
     def _handle_pipelined_cometd_request(
-        self, client: CometDClient, sender_address: str | None, body: bytes
+        self,
+        client: CometDClient,
+        sender_address: str | None,
+        body: bytes,
+        language: str = "",
     ) -> None:
         """
         Queue the replies to a request sent on the client's open stream.
@@ -1617,8 +1640,11 @@ class SlimProtoCLI:
         :param client: The CometD client the stream belongs to.
         :param sender_address: The IP address the stream was opened from, if known.
         :param body: The request as it came in on the stream.
+        :param language: The Accept-Language of the request, "" when it had none.
         """
-        _, response, _ = self._process_cometd_messages(json.loads(body), sender_address)
+        _, response, _ = self._process_cometd_messages(
+            json.loads(body), sender_address, language
+        )
         for msg in response:
             with suppress(asyncio.QueueFull):
                 client.queue.put_nowait(cast("CometDResponse", msg))
@@ -1781,7 +1807,7 @@ class _PipelinedCometDParser:
     """Split the CometD requests a streaming client sends on its open connection."""
 
     def __init__(
-        self, on_request: Callable[[bytes], None], on_close: Callable[[], object]
+        self, on_request: Callable[[bytes, str], None], on_close: Callable[[], object]
     ) -> None:
         """Initialize."""
         self._on_request = on_request
@@ -1789,7 +1815,7 @@ class _PipelinedCometDParser:
         self._buffer = b""
 
     def feed_data(self, data: bytes) -> tuple[bool, bytes]:
-        """Hand each complete request body over; True closes the connection."""
+        """Hand each complete request body and its Accept-Language over; True closes the connection."""
         self._buffer += data
         while (head_end := self._buffer.find(b"\r\n\r\n")) != -1:
             head = self._buffer[:head_end]
@@ -1797,12 +1823,15 @@ class _PipelinedCometDParser:
                 self._on_close()
                 return True, b""
             length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+            language = re.search(rb"(?im)^accept-language:[ \t]*([^\r\n]*)", head)
             body_end = head_end + 4 + (int(length.group(1)) if length else 0)
             if len(self._buffer) < body_end:
                 break
             body = self._buffer[head_end + 4 : body_end]
             self._buffer = self._buffer[body_end:]
-            self._on_request(body)
+            self._on_request(
+                body, language.group(1).strip().decode("latin-1") if language else ""
+            )
         return False, b""
 
     def feed_eof(self) -> None:
