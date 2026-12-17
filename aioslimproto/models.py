@@ -520,6 +520,14 @@ PlayerStatusResponse = TypedDict(
         "uuid": str,
         "playlist_tracks": int,
         "item_loop": list[PlaylistItem],
+        "alarm_state": str,
+        "alarm_next": NotRequired[int],
+        "alarm_next2": NotRequired[int],
+        "alarm_version": NotRequired[int],
+        "alarm_repeat": NotRequired[int],
+        "alarm_days": NotRequired[str],
+        "alarm_snooze_seconds": int,
+        "alarm_timeout_seconds": int,
     },
 )
 

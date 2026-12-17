@@ -93,6 +93,8 @@ class SlimServer:
         self._server: asyncio.Server | None = None
         self._discovery: asyncio.BaseTransport | None = None
         self._players: dict[str, SlimClient] = {}
+        # Only disconnected players need a cached alarm.
+        self._alarms: dict[str, dict[str, Any]] = {}
 
     @property
     def players(self) -> list[SlimClient]:
@@ -130,6 +132,8 @@ class SlimServer:
             self._server.close()
         # Disconnect all clients and give them time to complete async cleanup
         for client in list(self._players.values()):
+            if (alarm := client.alarm) is not None:
+                self._alarms[client.player_id] = alarm
             client.disconnect()
         # Allow async cleanup tasks to run
         await asyncio.sleep(0.1)
@@ -215,6 +219,8 @@ class SlimServer:
                 # a socket that never got registered must not drop the one that did
                 if self._players.get(player_id) is not client:
                     return
+                if (alarm := client.alarm) is not None:
+                    self._alarms[player_id] = alarm
                 del self._players[player_id]
 
             if event_type == EventType.PLAYER_CONNECTED:
@@ -227,10 +233,15 @@ class SlimServer:
                     client.disconnect()
                     return
                 if existing:
-                    # player reconnected while we did not yet cleanup the old socket
+                    # Explicit disconnect cancels the reader before it saves the alarm.
+                    alarm = existing.alarm
                     existing.disconnect()
+                else:
+                    alarm = self._alarms.pop(player_id, None)
 
                 self._players[player_id] = client
+                if alarm is not None:
+                    client.restore_alarm(alarm)
 
             # forward all other events as-is
             self.signal_event(SlimEvent(event_type, player_id, data))
