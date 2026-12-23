@@ -38,6 +38,7 @@ from .const import (
     RECEIVER_LED_IDLE,
     RECEIVER_LED_OFF,
     RECEIVER_LED_PLAYING,
+    STREAM_CONFIRM_TIMEOUT,
 )
 from .display import SlimProtoDisplay
 from .errors import UnsupportedContentType
@@ -143,10 +144,10 @@ class SlimClient:
         # ignore trailing STMt heartbeats of the flushed stream so elapsed_time
         # doesn't keep reporting the previous position (e.g. right after a seek)
         self._awaiting_stream_start: bool = False
-        # the streams (strm-s) the player has not answered with an STMc yet; it sends
-        # the RESP of a stream only after that stream's STMc, so a RESP that arrives
-        # while one is open is stale
-        self._unconfirmed_streams: int = 0
+        # when the streams (strm-s) were sent that the player has not answered with an
+        # STMc yet, oldest first; it sends the RESP of a stream only after that stream's
+        # STMc, so a RESP that arrives while one is open is stale
+        self._unconfirmed_streams: list[float] = []
         # the stale RESP guard only applies to players known to send STMc
         self._stmc_seen: bool = False
         # set once the current stream's STMc arrived; any end of stream (DSCO)
@@ -825,7 +826,15 @@ class SlimClient:
         )
         self._auto_play = autostart
         self._start_held = not autostart and self._state == PlayerState.PAUSED
-        self._unconfirmed_streams += 1
+        # a stream still without its STMc after the timeout was dropped, as a WiiM does
+        # right after it connected: the ones after it must not wait for it
+        now = self._clock()
+        self._unconfirmed_streams = [
+            sent
+            for sent in self._unconfirmed_streams
+            if now - sent < STREAM_CONFIRM_TIMEOUT
+        ]
+        self._unconfirmed_streams.append(now)
         self._stream_stmc = False
         await self._send_strm(
             command=b"s",
@@ -1294,16 +1303,17 @@ class SlimClient:
     @property
     def _awaiting_stmc(self) -> bool:
         """Return whether the newest stream still awaits its STMc from the player."""
-        return self._stmc_seen and self._unconfirmed_streams > 0
+        return self._stmc_seen and bool(self._unconfirmed_streams)
 
     def _process_stat_stmc(self, data: bytes) -> None:
         """Process incoming stat STMc message (connected)."""
         self.logger.debug("STMc received - connected.")
         # srtm-s command received. Guaranteed to be the first response to an strm-s.
         self._stmc_seen = True
-        self._unconfirmed_streams = max(self._unconfirmed_streams - 1, 0)
+        # the player confirms its streams in order
+        del self._unconfirmed_streams[:1]
         # the STMc of a stream that was replaced since leaves the newest one unconfirmed
-        self._stream_stmc = self._unconfirmed_streams == 0
+        self._stream_stmc = not self._unconfirmed_streams
 
     def _process_stat_stmd(self, data: bytes) -> None:
         """Process incoming stat STMd message (decoder ready)."""

@@ -9,6 +9,8 @@ FALLBACK_MODEL = "Squeezebox"
 FALLLBACK_FIRMWARE = "Unknown"
 FALLBACK_SAMPLE_RATE = 96000
 HEARTBEAT_INTERVAL = 5
+# a player that takes up a stream (strm-s) confirms it (STMc) well within this time (s)
+STREAM_CONFIRM_TIMEOUT = 5
 # Squeezebox Receiver front LED colors (0x00RRGGBB)
 RECEIVER_LED_PLAYING = 0x00F0F0F0
 RECEIVER_LED_IDLE = 0x00101010
