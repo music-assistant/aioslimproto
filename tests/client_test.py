@@ -690,6 +690,30 @@ class TestStaleRespIsIgnored:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("gap", "handled"), [(5.0, True), (4.9, False)], ids=["dropped", "slow"]
+    )
+    async def test_a_stream_without_its_stmc_is_waited_for_a_limited_time(
+        self, live_client: SlimClient, gap: float, *, handled: bool
+    ) -> None:
+        """A stream the player never confirms does not silence the ones after it."""
+        now = [100.0]
+        live_client._clock = lambda: now[0]  # noqa: SLF001
+        live_client._process_stat_stmc(b"")  # noqa: SLF001
+        await live_client.play_url(url=_TRACK_URL, mime_type="audio/wav")
+        await live_client.stop()
+
+        now[0] += gap
+        await live_client.play_url(url=_NEXT_URL, mime_type="audio/wav")
+        live_client.send_frame = AsyncMock()
+        live_client._process_stat_stmc(b"")  # noqa: SLF001
+        await live_client._process_resp(_RESP_OK)  # noqa: SLF001
+
+        assert live_client.send_frame.await_args_list == (
+            [call(b"codc", b"p1321"), call(b"cont", _CONT_PAYLOAD)] if handled else []
+        )
+
+    @pytest.mark.asyncio
     async def test_player_without_stmc_still_gets_cont(
         self, live_client: SlimClient
     ) -> None:
