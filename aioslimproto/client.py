@@ -153,6 +153,9 @@ class SlimClient:
         # set once the current stream's STMc arrived; any end of stream (DSCO)
         # reported before that belongs to an earlier stream
         self._stream_stmc: bool = False
+        # set by a stop until the next stream is sent: a start (STMs) reported
+        # meanwhile is of the stream that was stopped
+        self._stream_stopped: bool = False
         # set while the player's output plays nothing (after a flush or STMu, until
         # STMs), so a stream that ends before playback started must be unpaused
         self._output_idle: bool = True
@@ -516,6 +519,7 @@ class SlimClient:
         if self._state == PlayerState.STOPPED:
             return
         await self._send_strm(b"q", flags=0)
+        self._stream_stopped = True
         # some players do not update their state by event so we force it here
         self._state = PlayerState.STOPPED
         self.signal_update()
@@ -836,6 +840,7 @@ class SlimClient:
         ]
         self._unconfirmed_streams.append(now)
         self._stream_stmc = False
+        self._stream_stopped = False
         await self._send_strm(
             command=b"s",
             codec_details=codec_details,
@@ -1378,6 +1383,8 @@ class SlimClient:
     async def _process_stat_stms(self, data: bytes) -> None:
         """Process incoming stat STMs message: Playback of new track has started."""
         self.logger.debug("STMs received - playback of new track has started")
+        if self._stream_stopped:
+            return
         self._state = PlayerState.PLAYING
         self._output_idle = False
         # a new track just started at position 0; reset the elapsed baseline and
