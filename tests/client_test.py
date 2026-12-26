@@ -1160,6 +1160,35 @@ class TestShortStreamStarts:
         assert self._unpaused(slim_client)
 
     @pytest.mark.asyncio
+    async def test_late_start_after_a_stop_leaves_the_player_stopped(
+        self, player: tuple[SlimClient, asyncio.StreamReader]
+    ) -> None:
+        """A start reported after the stop of its stream does not count."""
+        slim_client, reader = player
+        await self._play_and_receive(player, _stat(b"STMc"))
+        await slim_client.stop()
+
+        await self._receive(reader, _stat(b"STMs"))
+        assert slim_client.state == PlayerState.STOPPED
+
+        await self._play_and_receive(player, _stat(b"STMc"), _stat(b"STMs"))
+        assert slim_client.state == PlayerState.PLAYING
+
+    @pytest.mark.asyncio
+    async def test_gapless_stream_that_starts_after_the_end_of_playback_counts(
+        self, player: tuple[SlimClient, asyncio.StreamReader]
+    ) -> None:
+        """A track that starts only after the one before it ended (STMu) plays."""
+        slim_client, reader = player
+        await self._play_and_receive(player, _stat(b"STMc"), _stat(b"STMs"))
+        await slim_client.play_url(url=_TRACK_URL, enqueue=True)
+
+        await self._receive(reader, _stat(b"STMd"))
+        await self._receive(reader, _stat(b"STMc"), _stat(b"STMu"), _stat(b"STMs"))
+
+        assert slim_client.state == PlayerState.PLAYING
+
+    @pytest.mark.asyncio
     async def test_gapless_stream_is_left_to_play_on(
         self, player: tuple[SlimClient, asyncio.StreamReader]
     ) -> None:
